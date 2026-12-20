@@ -8,12 +8,23 @@ import {
 } from "@/lib/schema";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash";
 
 export function getConfiguredModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();
   return configured && configured.length > 0
     ? configured
     : DEFAULT_GEMINI_MODEL;
+}
+
+export function getFallbackModel(primaryModel: string): string | null {
+  const configured = process.env.GEMINI_FALLBACK_MODEL?.trim();
+  if (configured !== undefined) {
+    return configured.length > 0 && configured !== primaryModel
+      ? configured
+      : null;
+  }
+  return primaryModel === DEFAULT_GEMINI_MODEL ? DEFAULT_FALLBACK_MODEL : null;
 }
 
 export function isGeminiConfigured(): boolean {
@@ -24,6 +35,9 @@ export function isGeminiConfigured(): boolean {
 export type GeminiErrorCode =
   | "MISSING_API_KEY"
   | "QUOTA_EXHAUSTED"
+  | "MODEL_UNAVAILABLE"
+  | "PROVIDER_AUTH_ERROR"
+  | "INVALID_MODEL"
   | "INVALID_OUTPUT"
   | "UPSTREAM_ERROR";
 
@@ -57,7 +71,25 @@ export function isQuotaError(error: unknown): boolean {
   return /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(message);
 }
 
-const SYSTEM_PROMPT = [
+export function isUnavailableError(error: unknown): boolean {
+  if (!error) return false;
+  const status =
+    typeof error === "object" && "status" in error
+      ? Number((error as { status?: unknown }).status)
+      : NaN;
+  if (status === 503) return true;
+
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : JSON.stringify(error);
+
+  return /503|UNAVAILABLE|high demand|overloaded/i.test(message);
+}
+
+export const SYSTEM_PROMPT = [
   "You are BRIEFREADY, an expert senior product manager and solutions architect.",
   "Analyze the user's raw, often vague client project description and extract a structured discovery brief.",
   "Strict grounding rules:",
@@ -105,58 +137,24 @@ function buildJsonSchema(): Record<string, unknown> {
   return z.toJSONSchema(GeminiOutputSchema) as Record<string, unknown>;
 }
 
-export async function analyzeWithGemini(
+function stripJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : trimmed;
+}
+
+export function finalizeLiveAnalysis(
   inputText: string,
-  options?: {
-    apiKey?: string;
-    model?: string;
-    client?: GeminiClientLike;
-  }
-): Promise<AnalysisResult> {
-  const apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY?.trim();
-  const model = options?.model ?? getConfiguredModel();
-
-  if (!apiKey && !options?.client) {
-    throw new GeminiAnalysisError(
-      "MISSING_API_KEY",
-      "GEMINI_API_KEY is not configured on the server. Add a free Google AI Studio key to .env.local (or Vercel environment variables) to enable live Gemini analysis.",
-      503
-    );
-  }
-
-  const client = options?.client ?? createDefaultClient(apiKey!);
-  let rawText: string;
-
-  try {
-    rawText = await client.generateJson({
-      model,
-      systemInstruction: SYSTEM_PROMPT,
-      prompt: `Client project description:\n"""\n${inputText}\n"""`,
-      jsonSchema: buildJsonSchema(),
-    });
-  } catch (error) {
-    if (isQuotaError(error)) {
-      throw new GeminiAnalysisError(
-        "QUOTA_EXHAUSTED",
-        "The free-tier Gemini API rate limit or daily quota has been reached. Please wait a moment and try again, or switch to clearly labeled Demo Mode.",
-        429
-      );
-    }
-
-    throw new GeminiAnalysisError(
-      "UPSTREAM_ERROR",
-      "Could not reach the Gemini API right now. Please try again in a moment, or preview using Demo Mode.",
-      502
-    );
-  }
-
+  model: string,
+  rawText: string
+): AnalysisResult {
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(rawText);
+    parsedJson = JSON.parse(stripJsonFences(rawText));
   } catch {
     throw new GeminiAnalysisError(
       "INVALID_OUTPUT",
-      "Gemini returned malformed JSON. Please retry the analysis.",
+      "The AI provider returned malformed JSON. Please retry the analysis.",
       502
     );
   }
@@ -165,7 +163,7 @@ export async function analyzeWithGemini(
   if (!validated.success) {
     throw new GeminiAnalysisError(
       "INVALID_OUTPUT",
-      "Gemini returned an incomplete response that failed validation. Please retry the analysis.",
+      "The AI provider returned an incomplete response that failed validation. Please retry the analysis.",
       502
     );
   }
@@ -194,4 +192,90 @@ export async function analyzeWithGemini(
     })),
     clientQuestions: data.clientQuestions,
   };
+}
+
+export async function analyzeWithGemini(
+  inputText: string,
+  options?: {
+    apiKey?: string;
+    model?: string;
+    client?: GeminiClientLike;
+  }
+): Promise<AnalysisResult> {
+  const apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY?.trim();
+  const model = options?.model ?? getConfiguredModel();
+
+  if (!apiKey && !options?.client) {
+    throw new GeminiAnalysisError(
+      "MISSING_API_KEY",
+      "GEMINI_API_KEY is not configured on the server. Add a free Google AI Studio key to .env.local (or Vercel environment variables) to enable live Gemini analysis.",
+      503
+    );
+  }
+
+  const client = options?.client ?? createDefaultClient(apiKey!);
+  const jsonSchema = buildJsonSchema();
+  const prompt = `Client project description:\n"""\n${inputText}\n"""`;
+
+  const candidateModels = [model];
+  const fallbackModel = getFallbackModel(model);
+  if (fallbackModel) {
+    candidateModels.push(fallbackModel);
+  }
+
+  let rawText = "";
+  let activeModel = model;
+  let lastError: unknown;
+
+  for (let i = 0; i < candidateModels.length; i++) {
+    activeModel = candidateModels[i];
+    try {
+      rawText = await client.generateJson({
+        model: activeModel,
+        systemInstruction: SYSTEM_PROMPT,
+        prompt,
+        jsonSchema,
+      });
+      lastError = undefined;
+      break;
+    } catch (error) {
+      lastError = error;
+      if (isQuotaError(error)) {
+        throw new GeminiAnalysisError(
+          "QUOTA_EXHAUSTED",
+          "The free-tier Gemini API rate limit or daily quota has been reached. Please wait a moment and try again, or switch to clearly labeled Demo Mode.",
+          429
+        );
+      }
+
+      const hasNextFallback = i < candidateModels.length - 1;
+      if (isUnavailableError(error) && hasNextFallback) {
+        continue;
+      }
+
+      if (isUnavailableError(error)) {
+        throw new GeminiAnalysisError(
+          "MODEL_UNAVAILABLE",
+          "Gemini models are temporarily experiencing high demand. Please retry in a moment, or preview using Demo Mode.",
+          503
+        );
+      }
+
+      throw new GeminiAnalysisError(
+        "UPSTREAM_ERROR",
+        "Could not reach the Gemini API right now. Please try again in a moment, or preview using Demo Mode.",
+        502
+      );
+    }
+  }
+
+  if (lastError) {
+    throw new GeminiAnalysisError(
+      "UPSTREAM_ERROR",
+      "Could not reach the Gemini API right now. Please try again in a moment, or preview using Demo Mode.",
+      502
+    );
+  }
+
+  return finalizeLiveAnalysis(inputText, activeModel, rawText);
 }

@@ -122,6 +122,18 @@ export function formatQuestionsAsMarkdown(
     .join("\n");
 }
 
+export function buildMarkdownFilename(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/g, "");
+
+  return `${slug || "briefready-brief"}.md`;
+}
+
 export function formatAnalysisAsMarkdown(result: AnalysisResult): string {
   const headerNote =
     result.meta.mode === "demo"

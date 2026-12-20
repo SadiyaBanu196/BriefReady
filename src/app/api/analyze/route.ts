@@ -1,15 +1,38 @@
 import { NextResponse } from "next/server";
-import { buildDemoAnalysis } from "@/lib/demo-analyzer";
 import {
-  GeminiAnalysisError,
-  analyzeWithGemini,
-  isGeminiConfigured,
-} from "@/lib/gemini";
+  analyzeWithConfiguredProvider,
+  isAIConfigured,
+} from "@/lib/ai-provider";
+import { buildDemoAnalysis } from "@/lib/demo-analyzer";
+import { GeminiAnalysisError } from "@/lib/gemini";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { AnalyzeRequestSchema } from "@/lib/schema";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
+  const clientIp = getClientIp(request);
+  const rateLimit = checkRateLimit(clientIp);
+  if (!rateLimit.allowed) {
+    return NextResponse.json(
+      {
+        code: "RATE_LIMITED",
+        message: `Too many analysis requests. Please wait ${rateLimit.retryAfterSeconds}s and try again.`,
+        retryAfterSeconds: rateLimit.retryAfterSeconds,
+      },
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(rateLimit.retryAfterSeconds),
+          "X-RateLimit-Limit": String(rateLimit.limit),
+          "X-RateLimit-Remaining": "0",
+          "X-RateLimit-Reset": String(Math.ceil(rateLimit.resetAt / 1000)),
+        },
+      }
+    );
+  }
+
   let body: unknown;
   try {
     body = await request.json();
@@ -38,12 +61,12 @@ export async function POST(request: Request) {
 
   const { inputText, allowDemoFallback } = parsed.data;
 
-  if (!isGeminiConfigured()) {
+  if (!isAIConfigured()) {
     if (allowDemoFallback) {
       return NextResponse.json(
         buildDemoAnalysis(
           inputText,
-          "Live Gemini AI is unavailable because GEMINI_API_KEY is not configured. Showing clearly labeled Demo Mode output."
+          "Live AI is unavailable because GEMINI_API_KEY (or AI_API_KEY) is not configured. Showing clearly labeled Demo Mode output."
         )
       );
     }
@@ -52,14 +75,14 @@ export async function POST(request: Request) {
       {
         code: "MISSING_API_KEY",
         message:
-          "GEMINI_API_KEY is not configured on the server. Add a free Google AI Studio API key to enable live AI analysis.",
+          "Server AI credentials are not configured (set GEMINI_API_KEY, or AI_PROVIDER / AI_BASE_URL / AI_API_KEY / AI_MODEL) to enable live AI analysis.",
       },
       { status: 503 }
     );
   }
 
   try {
-    const result = await analyzeWithGemini(inputText);
+    const result = await analyzeWithConfiguredProvider(inputText);
     return NextResponse.json(result);
   } catch (error) {
     if (error instanceof GeminiAnalysisError) {

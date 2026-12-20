@@ -41,10 +41,10 @@ export function CopyButton({
 
   const styles =
     variant === "primary"
-      ? "bg-slate-900 text-white hover:bg-slate-800 border border-slate-900"
+      ? "bg-slate-900 text-white hover:bg-slate-800 border border-slate-900 dark:bg-indigo-600 dark:border-indigo-600 dark:hover:bg-indigo-500"
       : variant === "subtle"
-        ? "bg-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent"
-        : "bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 shadow-xs";
+        ? "bg-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+        : "bg-white text-slate-700 hover:bg-slate-50 border border-slate-200 shadow-xs dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 dark:hover:bg-slate-700";
 
   return (
     <button

@@ -10,6 +10,7 @@ import {
   isSourcePhraseGrounded,
 } from "@/lib/grounding";
 import {
+  buildMarkdownFilename,
   formatAnalysisAsMarkdown,
   formatDeliverablesAsMarkdown,
   formatQuestionsAsMarkdown,
@@ -223,5 +224,73 @@ describe("markdown formatting", () => {
     expect(md).toContain("GEMINI_API_KEY is not configured.");
     expect(md).toContain("# Booking Site");
     expect(md).toContain('[Confirmed] Online payment');
+  });
+
+  it("builds clean slugified markdown filenames with fallback", () => {
+    expect(buildMarkdownFilename("Fast Booking App (MVP v1)!")).toBe(
+      "fast-booking-app-mvp-v1.md"
+    );
+    expect(buildMarkdownFilename("   ---   ")).toBe("briefready-brief.md");
+  });
+
+  it("exports the user's edited brief fields rather than stale initial text", () => {
+    const md = formatAnalysisAsMarkdown({
+      meta: {
+        mode: "gemini",
+        model: "gemini-3.5-flash-lite",
+        analyzedAt: "2026-12-20T10:00:00.000Z",
+        groundingStats: { totalWithSource: 1, verified: 1, unverified: 0 },
+      },
+      inputText: "Build a booking site where customers pay online.",
+      requirements: [
+        {
+          id: "r1",
+          title: "Online payment",
+          description: "Accept online payments.",
+          status: "Unclear",
+          category: "Payments",
+          sourcePhrase: "pay online",
+          sourceVerified: true,
+          rationale: "User marked unclear pending gateway choice.",
+        },
+      ],
+      vaguePhrases: [],
+      unansweredDecisions: [],
+      projectBrief: {
+        title: "Edited Tutor Marketplace Brief",
+        summary: "Updated executive summary after client call.",
+        goals: ["Launch city-wide booking"],
+        targetUsers: ["Local tutors"],
+        scopeIn: ["Tutor calendar"],
+        scopeOut: ["Video streaming"],
+        constraints: ["$5k fixed cap"],
+        timelineAndBudget: "6 weeks, $5,000",
+      },
+      deliverables: [
+        {
+          id: "d1",
+          item: "Stripe Checkout",
+          description: "Edited deliverable",
+          done: true,
+          linkedRequirementIds: ["r1"],
+        },
+      ],
+      clientQuestions: [
+        {
+          id: "q1",
+          question: "Confirm Stripe account owner?",
+          priority: "P0",
+          reason: "Needed for payouts",
+          linkedItem: "r1",
+        },
+      ],
+    });
+
+    expect(md).toContain("# Edited Tutor Marketplace Brief");
+    expect(md).toContain("Updated executive summary after client call.");
+    expect(md).toContain("6 weeks, $5,000");
+    expect(md).toContain("[Unclear] Online payment");
+    expect(md).toContain("- [x] **Stripe Checkout**");
+    expect(md).toContain("Confirm Stripe account owner?");
   });
 });
