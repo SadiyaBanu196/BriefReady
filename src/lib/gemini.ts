@@ -9,6 +9,12 @@ import {
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash";
+export const DEFAULT_GEMINI_TIMEOUT_MS = 20_000;
+
+export function getGeminiTimeoutMs(): number {
+  const raw = Number(process.env.GEMINI_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 50 ? raw : DEFAULT_GEMINI_TIMEOUT_MS;
+}
 
 export function getConfiguredModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();
@@ -53,40 +59,112 @@ export class GeminiAnalysisError extends Error {
   }
 }
 
+function getErrorStatus(error: unknown): number {
+  if (!error || typeof error !== "object") return NaN;
+  if ("status" in error) {
+    return Number((error as { status?: unknown }).status);
+  }
+  if ("statusCode" in error) {
+    return Number((error as { statusCode?: unknown }).statusCode);
+  }
+  return NaN;
+}
+
+function getErrorCode(error: unknown): string {
+  if (!error || typeof error !== "object" || !("code" in error)) return "";
+  return String((error as { code?: unknown }).code ?? "");
+}
+
+function getErrorMessage(error: unknown): string {
+  if (!error) return "";
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return "";
+  }
+}
+
 export function isQuotaError(error: unknown): boolean {
   if (!error) return false;
-  const status =
-    typeof error === "object" && "status" in error
-      ? Number((error as { status?: unknown }).status)
-      : NaN;
-  if (status === 429) return true;
-
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : JSON.stringify(error);
-
-  return /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(message);
+  if (getErrorStatus(error) === 429) return true;
+  return /429|RESOURCE_EXHAUSTED|quota|rate limit|too many requests/i.test(
+    getErrorMessage(error)
+  );
 }
 
 export function isUnavailableError(error: unknown): boolean {
   if (!error) return false;
-  const status =
-    typeof error === "object" && "status" in error
-      ? Number((error as { status?: unknown }).status)
-      : NaN;
-  if (status === 503) return true;
+  if (getErrorStatus(error) === 503) return true;
+  return /503|UNAVAILABLE|high demand|overloaded|service unavailable|capacity/i.test(
+    getErrorMessage(error)
+  );
+}
 
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : JSON.stringify(error);
+export function isTimeoutError(error: unknown): boolean {
+  if (!error) return false;
+  const status = getErrorStatus(error);
+  if (status === 408 || status === 504) return true;
 
-  return /503|UNAVAILABLE|high demand|overloaded/i.test(message);
+  if (error instanceof Error) {
+    if (
+      error.name === "TimeoutError" ||
+      error.name === "AbortError" ||
+      error.name === "APIConnectionTimeoutError"
+    ) {
+      return true;
+    }
+  }
+
+  const code = getErrorCode(error);
+  if (
+    /^(ETIMEDOUT|ESOCKETTIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|ABORT_ERR)$/i.test(
+      code
+    )
+  ) {
+    return true;
+  }
+
+  return /timeout|timed out|deadline_exceeded|deadline exceeded|504|408|aborted/i.test(
+    getErrorMessage(error)
+  );
+}
+
+export function isAuthError(error: unknown): boolean {
+  if (!error) return false;
+  const status = getErrorStatus(error);
+  if (status === 401 || status === 403) return true;
+  return /API_KEY_INVALID|invalid api key|unauthorized|permission_denied/i.test(
+    getErrorMessage(error)
+  );
+}
+
+export function isInvalidModelError(error: unknown): boolean {
+  if (!error) return false;
+  const status = getErrorStatus(error);
+  if (status === 404) return true;
+  if (status === 400) {
+    return /model|not found|unknown/i.test(getErrorMessage(error));
+  }
+  return false;
+}
+
+export function isTransientServerError(error: unknown): boolean {
+  if (!error) return false;
+  const status = getErrorStatus(error);
+  if (status >= 500 && status <= 599) return true;
+
+  const code = getErrorCode(error);
+  if (
+    /^(ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE)$/i.test(code)
+  ) {
+    return true;
+  }
+
+  return /500|502|504|INTERNAL|BAD_GATEWAY|GATEWAY_TIMEOUT|SERVER_ERROR|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|network error|socket hang up|temporarily/i.test(
+    getErrorMessage(error)
+  );
 }
 
 export const SYSTEM_PROMPT = [
@@ -109,14 +187,30 @@ export interface GeminiClientLike {
     systemInstruction: string;
     prompt: string;
     jsonSchema: Record<string, unknown>;
+    abortSignal?: AbortSignal;
   }): Promise<string>;
 }
 
-function createDefaultClient(apiKey: string): GeminiClientLike {
-  const ai = new GoogleGenAI({ apiKey });
+function createDefaultClient(
+  apiKey: string,
+  timeoutMs: number
+): GeminiClientLike {
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: timeoutMs,
+      retryOptions: { attempts: 1 },
+    },
+  });
 
   return {
-    async generateJson({ model, systemInstruction, prompt, jsonSchema }) {
+    async generateJson({
+      model,
+      systemInstruction,
+      prompt,
+      jsonSchema,
+      abortSignal,
+    }) {
       const response = await ai.models.generateContent({
         model,
         contents: prompt,
@@ -125,12 +219,38 @@ function createDefaultClient(apiKey: string): GeminiClientLike {
           temperature: 0.2,
           responseMimeType: "application/json",
           responseJsonSchema: jsonSchema,
+          abortSignal,
         },
       });
 
       return response.text ?? "";
     },
   };
+}
+
+async function runWithTimeout<T>(
+  work: (abortSignal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error("Gemini request timed out.");
+      err.name = "TimeoutError";
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([work(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function buildJsonSchema(): Record<string, unknown> {
@@ -200,10 +320,13 @@ export async function analyzeWithGemini(
     apiKey?: string;
     model?: string;
     client?: GeminiClientLike;
+    timeoutMs?: number;
+    disableModelFallback?: boolean;
   }
 ): Promise<AnalysisResult> {
   const apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY?.trim();
   const model = options?.model ?? getConfiguredModel();
+  const timeoutMs = options?.timeoutMs ?? getGeminiTimeoutMs();
 
   if (!apiKey && !options?.client) {
     throw new GeminiAnalysisError(
@@ -213,14 +336,16 @@ export async function analyzeWithGemini(
     );
   }
 
-  const client = options?.client ?? createDefaultClient(apiKey!);
+  const client = options?.client ?? createDefaultClient(apiKey!, timeoutMs);
   const jsonSchema = buildJsonSchema();
   const prompt = `Client project description:\n"""\n${inputText}\n"""`;
 
   const candidateModels = [model];
-  const fallbackModel = getFallbackModel(model);
-  if (fallbackModel) {
-    candidateModels.push(fallbackModel);
+  if (!options?.disableModelFallback) {
+    const fallbackModel = getFallbackModel(model);
+    if (fallbackModel) {
+      candidateModels.push(fallbackModel);
+    }
   }
 
   let rawText = "";
@@ -230,12 +355,17 @@ export async function analyzeWithGemini(
   for (let i = 0; i < candidateModels.length; i++) {
     activeModel = candidateModels[i];
     try {
-      rawText = await client.generateJson({
-        model: activeModel,
-        systemInstruction: SYSTEM_PROMPT,
-        prompt,
-        jsonSchema,
-      });
+      rawText = await runWithTimeout(
+        (abortSignal) =>
+          client.generateJson({
+            model: activeModel,
+            systemInstruction: SYSTEM_PROMPT,
+            prompt,
+            jsonSchema,
+            abortSignal,
+          }),
+        timeoutMs
+      );
       lastError = undefined;
       break;
     } catch (error) {
@@ -248,8 +378,29 @@ export async function analyzeWithGemini(
         );
       }
 
+      if (isAuthError(error)) {
+        throw new GeminiAnalysisError(
+          "PROVIDER_AUTH_ERROR",
+          "Gemini API authentication failed. Verify your server-side GEMINI_API_KEY configuration.",
+          502
+        );
+      }
+
+      if (isInvalidModelError(error)) {
+        throw new GeminiAnalysisError(
+          "INVALID_MODEL",
+          `The configured Gemini model "${activeModel}" was rejected. Check GEMINI_MODEL.`,
+          400
+        );
+      }
+
       const hasNextFallback = i < candidateModels.length - 1;
-      if (isUnavailableError(error) && hasNextFallback) {
+      if (
+        (isUnavailableError(error) ||
+          isTimeoutError(error) ||
+          isTransientServerError(error)) &&
+        hasNextFallback
+      ) {
         continue;
       }
 
@@ -258,6 +409,14 @@ export async function analyzeWithGemini(
           "MODEL_UNAVAILABLE",
           "Gemini models are temporarily experiencing high demand. Please retry in a moment, or preview using Demo Mode.",
           503
+        );
+      }
+
+      if (isTimeoutError(error)) {
+        throw new GeminiAnalysisError(
+          "UPSTREAM_ERROR",
+          "The Gemini API timed out while analyzing this brief. Please retry in a moment, or preview using Demo Mode.",
+          504
         );
       }
 

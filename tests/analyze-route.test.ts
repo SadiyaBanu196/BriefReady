@@ -11,8 +11,10 @@ import {
 import {
   analyzeWithConfiguredProvider,
   analyzeWithOpenAICompatible,
+  getConfiguredProvider,
 } from "@/lib/ai-provider";
 import { checkRateLimit, resetRateLimiter } from "@/lib/rate-limit";
+import { AnalysisResultSchema } from "@/lib/schema";
 
 const SAMPLE_VALID_JSON = JSON.stringify({
   requirements: [
@@ -329,6 +331,11 @@ describe("analyzeWithOpenAICompatible", () => {
       "https://api.groq.com/openai/v1/chat/completions",
       expect.objectContaining({ method: "POST" })
     );
+    const bodySent = JSON.parse(
+      String((fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1]?.body)
+    );
+    expect(bodySent.max_tokens).toBe(4096);
+    expect(bodySent.reasoning_effort).toBeUndefined();
     expect(result.meta.mode).toBe("gemini");
     expect(result.meta.model).toBe("llama-3.3-70b-versatile");
     expect(result.requirements[0].sourceVerified).toBe(true);
@@ -508,7 +515,7 @@ describe("cross-provider fallback", () => {
     vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
     vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
     vi.stubEnv("AI_API_KEY", "openai-secret-key");
-    vi.stubEnv("AI_MODEL", "llama-3.3-70b-versatile");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
 
     const runGemini = vi.fn(async () => {
       throw new GeminiAnalysisError("QUOTA_EXHAUSTED", "Quota hit", 429);
@@ -547,7 +554,7 @@ describe("cross-provider fallback", () => {
     vi.stubEnv("AI_PROVIDER", "openai-compatible");
     vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
     vi.stubEnv("AI_API_KEY", "openai-secret-key");
-    vi.stubEnv("AI_MODEL", "llama-3.3-70b-versatile");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
     vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
 
     const runOpenAICompatible = vi.fn(async () => {
@@ -610,7 +617,7 @@ describe("cross-provider fallback", () => {
     vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
     vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
     vi.stubEnv("AI_API_KEY", "openai-secret-key");
-    vi.stubEnv("AI_MODEL", "llama-3.3-70b-versatile");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
 
     const runGemini = vi.fn(async () => {
       throw new GeminiAnalysisError("PROVIDER_AUTH_ERROR", "Auth failed.", 502);
@@ -629,5 +636,310 @@ describe("cross-provider fallback", () => {
 
     expect(runGemini).toHaveBeenCalledTimes(1);
     expect(runOpenAICompatible).not.toHaveBeenCalled();
+  });
+
+  it("keeps Gemini as primary when AI_PROVIDER is unset and backup OpenAI-compatible env vars are set", () => {
+    vi.stubEnv("AI_PROVIDER", "");
+    vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", "openai-secret-key");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
+
+    expect(getConfiguredProvider()).toBe("gemini");
+  });
+
+  it("immediately fails over from Gemini 503 without retrying GEMINI_FALLBACK_MODEL first", async () => {
+    vi.stubEnv("AI_PROVIDER", "");
+    vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
+    vi.stubEnv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL);
+    vi.stubEnv("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL);
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", "openai-secret-key");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
+
+    const geminiCalls: string[] = [];
+    const runGemini = vi.fn(async (inputText: string, opts?: Parameters<typeof analyzeWithGemini>[1]) =>
+      analyzeWithGemini(inputText, {
+        ...opts,
+        client: {
+          generateJson: async ({ model }) => {
+            geminiCalls.push(model);
+            const err = new Error("503 UNAVAILABLE: overloaded") as Error & { status: number };
+            err.status = 503;
+            throw err;
+          },
+        },
+      })
+    );
+
+    const fakeFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: SAMPLE_VALID_JSON } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    const result = await analyzeWithConfiguredProvider(
+      "Build a fast booking portal where customers pay online.",
+      { runGemini, fetchFn: fakeFetch }
+    );
+
+    expect(geminiCalls).toEqual([DEFAULT_GEMINI_MODEL]);
+    expect(fakeFetch).toHaveBeenCalledTimes(1);
+    expect(AnalysisResultSchema.safeParse(result).success).toBe(true);
+    expect(result.meta.model).toBe("openai/gpt-oss-120b");
+    expect(result.requirements[0].sourceVerified).toBe(true);
+    expect(result.requirements[1].sourceVerified).toBe(false);
+    expect(result.meta.groundingStats).toEqual({
+      totalWithSource: 2,
+      verified: 1,
+      unverified: 1,
+    });
+  });
+
+  it("immediately fails over on Gemini 429 and passes schema and grounding validation", async () => {
+    vi.stubEnv("AI_PROVIDER", "gemini");
+    vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", "openai-secret-key");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
+
+    const runGemini = vi.fn(async (inputText: string, opts?: Parameters<typeof analyzeWithGemini>[1]) =>
+      analyzeWithGemini(inputText, {
+        ...opts,
+        client: {
+          generateJson: async () => {
+            const err = new Error("429 RESOURCE_EXHAUSTED") as Error & { status: number };
+            err.status = 429;
+            throw err;
+          },
+        },
+      })
+    );
+
+    const fakeFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: SAMPLE_VALID_JSON } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    const result = await analyzeWithConfiguredProvider(
+      "Build a fast booking portal where customers pay online.",
+      { runGemini, fetchFn: fakeFetch }
+    );
+
+    expect(runGemini).toHaveBeenCalledTimes(1);
+    expect(fakeFetch).toHaveBeenCalledTimes(1);
+    const bodySent = JSON.parse(
+      String((fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1]?.body)
+    );
+    expect(bodySent.max_tokens).toBe(4096);
+    expect(bodySent.reasoning_effort).toBe("low");
+    expect(AnalysisResultSchema.safeParse(result).success).toBe(true);
+    expect(result.meta.model).toBe("openai/gpt-oss-120b");
+    expect(result.requirements[0].sourceVerified).toBe(true);
+    expect(result.requirements[1].sourceVerified).toBe(false);
+  });
+
+  it("immediately fails over on Gemini timeout to backup provider", async () => {
+    vi.stubEnv("AI_PROVIDER", "gemini");
+    vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
+    vi.stubEnv("GEMINI_TIMEOUT_MS", "50");
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", "openai-secret-key");
+    vi.stubEnv("AI_MODEL", "openai/gpt-oss-120b");
+
+    const runGemini = vi.fn(async (inputText: string, opts?: Parameters<typeof analyzeWithGemini>[1]) =>
+      analyzeWithGemini(inputText, {
+        ...opts,
+        timeoutMs: 50,
+        client: {
+          generateJson: () => new Promise<string>(() => {}),
+        },
+      })
+    );
+
+    const fakeFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: SAMPLE_VALID_JSON } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    const result = await analyzeWithConfiguredProvider(
+      "Build a fast booking portal where customers pay online.",
+      { runGemini, fetchFn: fakeFetch }
+    );
+
+    expect(runGemini).toHaveBeenCalledTimes(1);
+    expect(fakeFetch).toHaveBeenCalledTimes(1);
+    const bodySent = JSON.parse(
+      String((fakeFetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1]?.body)
+    );
+    expect(bodySent.max_tokens).toBe(4096);
+    expect(bodySent.reasoning_effort).toBe("low");
+    expect(AnalysisResultSchema.safeParse(result).success).toBe(true);
+    expect(result.meta.model).toBe("openai/gpt-oss-120b");
+    expect(result.requirements[0].sourceVerified).toBe(true);
+  });
+
+  it("fails over on Gemini transient server error (500) and falls through backup failure to final fallback provider", async () => {
+    vi.stubEnv("AI_PROVIDER", "");
+    vi.stubEnv("GEMINI_API_KEY", "gemini-secret-key");
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", "backup-secret-key");
+    vi.stubEnv("AI_MODEL", "llama-3.3-70b-versatile");
+    vi.stubEnv("AI_FALLBACK_BASE_URL", "https://openrouter.ai/api/v1");
+    vi.stubEnv("AI_FALLBACK_API_KEY", "final-secret-key");
+    vi.stubEnv("AI_FALLBACK_MODEL", "meta-llama/llama-3.3-70b-instruct:free");
+
+    const runGemini = vi.fn(async (inputText: string, opts?: Parameters<typeof analyzeWithGemini>[1]) =>
+      analyzeWithGemini(inputText, {
+        ...opts,
+        client: {
+          generateJson: async () => {
+            const err = new Error("500 INTERNAL server error") as Error & { status: number };
+            err.status = 500;
+            throw err;
+          },
+        },
+      })
+    );
+
+    const calledUrls: string[] = [];
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.startsWith("https://api.groq.com/")) {
+        return new Response("Overloaded", { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: SAMPLE_VALID_JSON } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await analyzeWithConfiguredProvider(
+      "Build a fast booking portal where customers pay online.",
+      { runGemini, fetchFn: fakeFetch }
+    );
+
+    expect(runGemini).toHaveBeenCalledTimes(1);
+    expect(calledUrls).toEqual([
+      "https://api.groq.com/openai/v1/chat/completions",
+      "https://openrouter.ai/api/v1/chat/completions",
+    ]);
+    expect(AnalysisResultSchema.safeParse(result).success).toBe(true);
+    expect(result.meta.model).toBe("meta-llama/llama-3.3-70b-instruct:free");
+    expect(result.meta.notice).toContain("final fallback provider");
+    expect(result.requirements[0].sourceVerified).toBe(true);
+    expect(result.requirements[1].sourceVerified).toBe(false);
+  });
+
+  it("returns clean user-friendly error when primary, backup, and final fallback all fail without leaking secrets or stack traces", async () => {
+    const geminiSecret = "AIzaSyGeminiSecret123";
+    const backupSecret = "gsk_BackupSecret456";
+    const finalSecret = "sk_or_FinalSecret789";
+
+    vi.stubEnv("AI_PROVIDER", "");
+    vi.stubEnv("GEMINI_API_KEY", geminiSecret);
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", backupSecret);
+    vi.stubEnv("AI_MODEL", "llama-3.3-70b-versatile");
+    vi.stubEnv("AI_FALLBACK_BASE_URL", "https://openrouter.ai/api/v1");
+    vi.stubEnv("AI_FALLBACK_API_KEY", finalSecret);
+    vi.stubEnv("AI_FALLBACK_MODEL", "meta-llama/llama-3.3-70b-instruct:free");
+
+    const runGemini = vi.fn(async () => {
+      throw new GeminiAnalysisError("MODEL_UNAVAILABLE", "Gemini 503", 503);
+    });
+
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://api.groq.com/")) {
+        return new Response(`raw error with ${backupSecret}`, { status: 503 });
+      }
+      return new Response(`raw error with ${finalSecret}`, { status: 502 });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      analyzeWithConfiguredProvider(
+        "Build a fast booking portal where customers pay online.",
+        { runGemini, fetchFn: fakeFetch }
+      )
+    ).rejects.toSatisfy((err: GeminiAnalysisError) => {
+      const msg = err.message;
+      return (
+        err instanceof GeminiAnalysisError &&
+        err.httpStatus === 502 &&
+        msg.includes("All configured AI providers") &&
+        !msg.includes(geminiSecret) &&
+        !msg.includes(backupSecret) &&
+        !msg.includes(finalSecret) &&
+        !msg.includes("raw error") &&
+        !msg.includes("at ")
+      );
+    });
+
+    expect(runGemini).toHaveBeenCalledTimes(1);
+    expect(fakeFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST /api/analyze returns clean sanitized error JSON when all providers fail", async () => {
+    const geminiSecret = "AIzaSyRouteSecret111";
+    const backupSecret = "gsk_RouteSecret222";
+
+    vi.stubEnv("GEMINI_API_KEY", geminiSecret);
+    vi.stubEnv("AI_BASE_URL", "https://api.groq.com/openai/v1");
+    vi.stubEnv("AI_API_KEY", backupSecret);
+    vi.stubEnv("AI_MODEL", "llama-3.3-70b-versatile");
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("groq.com")) {
+          return new Response(
+            `Upstream stack trace: Error at /app/secret ${backupSecret}`,
+            { status: 503 }
+          );
+        }
+        return new Response(`Gemini upstream failure ${geminiSecret}`, {
+          status: 503,
+        });
+      });
+
+    try {
+      const req = new Request("http://localhost/api/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          inputText: "Build a fast booking portal where customers pay online.",
+        }),
+      });
+
+      const res = await analyzePOST(req);
+      const rawBody = await res.text();
+      const parsed = JSON.parse(rawBody);
+
+      expect(res.status).toBe(503);
+      expect(parsed.code).toBe("MODEL_UNAVAILABLE");
+      expect(parsed.message).toContain("All configured AI providers");
+      expect(rawBody).not.toContain(geminiSecret);
+      expect(rawBody).not.toContain(backupSecret);
+      expect(rawBody).not.toContain("Upstream stack trace");
+      expect(parsed.stack).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

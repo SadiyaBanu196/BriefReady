@@ -5,11 +5,21 @@ import {
   finalizeLiveAnalysis,
   getConfiguredModel,
   isQuotaError,
+  isTimeoutError,
+  isTransientServerError,
   isUnavailableError,
 } from "@/lib/gemini";
 import type { AnalysisResult } from "@/lib/schema";
 
 export type AIProviderType = "gemini" | "openai-compatible";
+
+export const DEFAULT_OPENAI_TIMEOUT_MS = 20_000;
+
+export interface OpenAICompatibleConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
 
 const OPENAI_JSON_STRUCTURE_HINT = [
   "Return ONLY a valid JSON object matching this exact top-level structure:",
@@ -23,13 +33,19 @@ const OPENAI_JSON_STRUCTURE_HINT = [
   "}",
 ].join("\n");
 
-/** Resolves the active AI provider from server-side environment variables. */
+/** Resolves the primary AI provider from server-side environment variables.
+ * Gemini remains primary unless AI_PROVIDER explicitly selects OpenAI-compatible,
+ * or Gemini is unconfigured while OpenAI-compatible credentials are present.
+ */
 export function getConfiguredProvider(): AIProviderType {
   const raw = process.env.AI_PROVIDER?.trim().toLowerCase();
   if (raw === "openai-compatible" || raw === "openai") {
     return "openai-compatible";
   }
   if (raw === "gemini") {
+    return "gemini";
+  }
+  if (isProviderConfigured("gemini")) {
     return "gemini";
   }
   return getProviderBaseUrl().length > 0 ? "openai-compatible" : "gemini";
@@ -83,9 +99,28 @@ export function isProviderConfigured(provider: AIProviderType): boolean {
   );
 }
 
-/** Returns true when the active primary provider has all required server-side config. */
+/** Resolves an optional third/final OpenAI-compatible fallback provider configuration. */
+export function getFinalFallbackConfig(): OpenAICompatibleConfig | null {
+  const baseUrl =
+    process.env.AI_FALLBACK_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
+  const apiKey = process.env.AI_FALLBACK_API_KEY?.trim() ?? "";
+  const model = process.env.AI_FALLBACK_MODEL?.trim() ?? "";
+
+  if (!apiKey || !model || !/^https?:\/\//i.test(baseUrl)) {
+    return null;
+  }
+
+  return { baseUrl, apiKey, model };
+}
+
+/** Returns true when at least one configured AI provider is ready. */
 export function isAIConfigured(): boolean {
-  return isProviderConfigured(getConfiguredProvider());
+  const primary = getConfiguredProvider();
+  return (
+    isProviderConfigured(primary) ||
+    getBackupProvider(primary) !== null ||
+    getFinalFallbackConfig() !== null
+  );
 }
 
 /** Returns the configured backup provider if its credentials are also present. */
@@ -126,6 +161,15 @@ async function readSafeErrorDetail(response: Response): Promise<string> {
   }
 }
 
+function getOpenAITimeoutMs(): number {
+  const raw = Number(process.env.AI_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 50 ? raw : DEFAULT_OPENAI_TIMEOUT_MS;
+}
+
+function isReasoningModel(model: string): boolean {
+  return /(^|\/)(gpt-oss|o1|o3|o4|gpt-5|deepseek-r1|qwq)/i.test(model);
+}
+
 /**
  * Analyzes a client brief using an OpenAI-compatible `/chat/completions` endpoint
  * and applies the same Zod validation and verbatim source-phrase grounding as Gemini.
@@ -137,6 +181,7 @@ export async function analyzeWithOpenAICompatible(
     baseUrl?: string;
     model?: string;
     fetchFn?: typeof fetch;
+    timeoutMs?: number;
   }
 ): Promise<AnalysisResult> {
   const apiKey = options?.apiKey ?? getProviderApiKey("openai-compatible");
@@ -145,6 +190,7 @@ export async function analyzeWithOpenAICompatible(
     ""
   );
   const model = options?.model ?? getActiveModelName("openai-compatible");
+  const timeoutMs = options?.timeoutMs ?? getOpenAITimeoutMs();
 
   if (!apiKey) {
     throw new GeminiAnalysisError(
@@ -171,38 +217,65 @@ export async function analyzeWithOpenAICompatible(
   }
 
   const fetchImpl = options?.fetchFn ?? fetch;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let response: Response;
 
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error("OpenAI-compatible provider request timed out.");
+      err.name = "TimeoutError";
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
   try {
-    response = await fetchImpl(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.2,
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "system",
-            content: `${SYSTEM_PROMPT}\n\n${OPENAI_JSON_STRUCTURE_HINT}`,
-          },
-          {
-            role: "user",
-            content: `Client project description:\n"""\n${inputText}\n"""`,
-          },
-        ],
+    response = await Promise.race([
+      fetchImpl(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          max_tokens: 4096,
+          ...(isReasoningModel(model) ? { reasoning_effort: "low" } : {}),
+          response_format: { type: "json_object" },
+          messages: [
+            {
+              role: "system",
+              content: `${SYSTEM_PROMPT}\n\n${OPENAI_JSON_STRUCTURE_HINT}`,
+            },
+            {
+              role: "user",
+              content: `Client project description:\n"""\n${inputText}\n"""`,
+            },
+          ],
+        }),
+        signal: controller.signal,
       }),
-      signal: AbortSignal.timeout(30_000),
-    });
-  } catch {
+      timeoutPromise,
+    ]);
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new GeminiAnalysisError(
+        "UPSTREAM_ERROR",
+        "The backup AI provider timed out. Please try again in a moment, or preview using Demo Mode.",
+        504
+      );
+    }
     throw new GeminiAnalysisError(
       "UPSTREAM_ERROR",
       "Could not reach the configured AI provider right now. Please try again in a moment, or preview using Demo Mode.",
       502
     );
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 
   if (!response.ok) {
@@ -226,12 +299,21 @@ export async function analyzeWithOpenAICompatible(
 
     if (
       response.status === 404 ||
-      (response.status === 400 && /model|not found|unknown|invalid/i.test(detail))
+      (response.status === 400 &&
+        /model|not found|unknown model|invalid model/i.test(detail))
     ) {
       throw new GeminiAnalysisError(
         "INVALID_MODEL",
         `The configured model "${model}" was rejected by the AI provider. Check AI_MODEL.`,
         400
+      );
+    }
+
+    if (response.status === 408 || response.status === 504 || isTimeoutError(detail)) {
+      throw new GeminiAnalysisError(
+        "UPSTREAM_ERROR",
+        "The AI provider timed out. Please retry in a moment, or preview using Demo Mode.",
+        504
       );
     }
 
@@ -274,71 +356,213 @@ export async function analyzeWithOpenAICompatible(
 }
 
 function isFallbackEligibleError(error: unknown): boolean {
+  if (error instanceof GeminiAnalysisError) {
+    if (
+      error.code === "PROVIDER_AUTH_ERROR" ||
+      error.code === "INVALID_MODEL" ||
+      error.code === "MISSING_API_KEY"
+    ) {
+      return false;
+    }
+    return (
+      error.code === "QUOTA_EXHAUSTED" ||
+      error.code === "MODEL_UNAVAILABLE" ||
+      error.code === "UPSTREAM_ERROR" ||
+      error.httpStatus === 429 ||
+      error.httpStatus === 503 ||
+      error.httpStatus === 504 ||
+      error.httpStatus === 502 ||
+      error.httpStatus === 500 ||
+      error.httpStatus === 408
+    );
+  }
+
   return (
-    error instanceof GeminiAnalysisError &&
-    (error.httpStatus === 429 || error.httpStatus === 503)
+    isQuotaError(error) ||
+    isUnavailableError(error) ||
+    isTimeoutError(error) ||
+    isTransientServerError(error)
+  );
+}
+
+function buildAllProvidersFailedError(error: unknown): GeminiAnalysisError {
+  if (error instanceof GeminiAnalysisError) {
+    if (error.code === "QUOTA_EXHAUSTED") {
+      return new GeminiAnalysisError(
+        "QUOTA_EXHAUSTED",
+        "All configured AI providers are temporarily busy or rate-limited. Please wait a moment and try again, or preview using Demo Mode.",
+        429
+      );
+    }
+    if (error.code === "MODEL_UNAVAILABLE") {
+      return new GeminiAnalysisError(
+        "MODEL_UNAVAILABLE",
+        "All configured AI providers are temporarily unavailable. Please retry in a moment, or preview using Demo Mode.",
+        503
+      );
+    }
+    if (error.httpStatus === 504 || error.code === "UPSTREAM_ERROR") {
+      return new GeminiAnalysisError(
+        error.code,
+        "All configured AI providers failed to respond in time or encountered a temporary error. Please try again in a moment, or preview using Demo Mode.",
+        error.httpStatus >= 500 ? error.httpStatus : 502
+      );
+    }
+    return new GeminiAnalysisError(
+      error.code,
+      "All configured AI providers could not complete the analysis right now. Please try again in a moment, or preview using Demo Mode.",
+      error.httpStatus
+    );
+  }
+
+  if (isQuotaError(error)) {
+    return new GeminiAnalysisError(
+      "QUOTA_EXHAUSTED",
+      "All configured AI providers are temporarily busy or rate-limited. Please wait a moment and try again, or preview using Demo Mode.",
+      429
+    );
+  }
+
+  if (isUnavailableError(error)) {
+    return new GeminiAnalysisError(
+      "MODEL_UNAVAILABLE",
+      "All configured AI providers are temporarily unavailable. Please retry in a moment, or preview using Demo Mode.",
+      503
+    );
+  }
+
+  if (isTimeoutError(error)) {
+    return new GeminiAnalysisError(
+      "UPSTREAM_ERROR",
+      "All configured AI providers timed out while analyzing this brief. Please retry in a moment, or preview using Demo Mode.",
+      504
+    );
+  }
+
+  return new GeminiAnalysisError(
+    "UPSTREAM_ERROR",
+    "All configured AI providers are currently unavailable. Please try again in a moment, or preview using Demo Mode.",
+    502
   );
 }
 
 /**
- * Routes analysis to the configured primary AI provider, and if it fails with
- * 429 or 503, tries a configured backup provider once before surfacing an error.
+ * Routes analysis to the configured primary AI provider (Gemini by default),
+ * immediately fails over on 429/503/timeout/transient server errors to the
+ * configured backup provider, and tries one final configured fallback provider
+ * if available before surfacing a clean, user-friendly error.
  */
 export async function analyzeWithConfiguredProvider(
   inputText: string,
   options?: {
     runGemini?: typeof analyzeWithGemini;
     runOpenAICompatible?: typeof analyzeWithOpenAICompatible;
+    fetchFn?: typeof fetch;
   }
 ): Promise<AnalysisResult> {
   const primary = getConfiguredProvider();
   const backup = getBackupProvider(primary);
+  const rawFinalFallback = getFinalFallbackConfig();
+  const finalFallback =
+    rawFinalFallback &&
+    !(
+      (primary === "openai-compatible" || backup === "openai-compatible") &&
+      rawFinalFallback.baseUrl === getProviderBaseUrl() &&
+      rawFinalFallback.model === getActiveModelName("openai-compatible")
+    )
+      ? rawFinalFallback
+      : null;
+
+  const hasBackupTier = backup !== null || finalFallback !== null;
+  const runGeminiFn = options?.runGemini ?? analyzeWithGemini;
+  const runOpenAIFn = options?.runOpenAICompatible ?? analyzeWithOpenAICompatible;
 
   const runProvider = (provider: AIProviderType): Promise<AnalysisResult> => {
     if (provider === "openai-compatible") {
-      return (options?.runOpenAICompatible ?? analyzeWithOpenAICompatible)(
-        inputText
-      );
+      return runOpenAIFn(inputText, {
+        apiKey: getProviderApiKey("openai-compatible"),
+        baseUrl: getProviderBaseUrl(),
+        model: getActiveModelName("openai-compatible"),
+        fetchFn: options?.fetchFn,
+      });
     }
-    return (options?.runGemini ?? analyzeWithGemini)(inputText, {
+    return runGeminiFn(inputText, {
       apiKey: getProviderApiKey("gemini"),
       model: getActiveModelName("gemini"),
+      disableModelFallback: hasBackupTier,
     });
   };
 
   try {
+    if (
+      !isProviderConfigured(primary) &&
+      !options?.runGemini &&
+      !options?.runOpenAICompatible
+    ) {
+      throw new GeminiAnalysisError(
+        "MISSING_API_KEY",
+        "Primary AI provider credentials are missing.",
+        503
+      );
+    }
     return await runProvider(primary);
   } catch (primaryError) {
-    if (!isFallbackEligibleError(primaryError) || !backup) {
+    const canFallbackFromMissingPrimary =
+      primaryError instanceof GeminiAnalysisError &&
+      primaryError.code === "MISSING_API_KEY" &&
+      !isProviderConfigured(primary);
+
+    if (
+      (!isFallbackEligibleError(primaryError) &&
+        !canFallbackFromMissingPrimary) ||
+      !hasBackupTier
+    ) {
       if (primaryError instanceof GeminiAnalysisError) {
         throw primaryError;
       }
-      throw new GeminiAnalysisError(
-        "UPSTREAM_ERROR",
-        "Could not reach the configured AI provider right now. Please try again in a moment, or preview using Demo Mode.",
-        502
-      );
+      throw buildAllProvidersFailedError(primaryError);
     }
 
-    try {
-      const backupResult = await runProvider(backup);
-      return {
-        ...backupResult,
-        meta: {
-          ...backupResult.meta,
-          notice:
-            "Primary AI provider was temporarily unavailable; completed using the configured backup provider.",
-        },
-      };
-    } catch (backupError) {
-      if (backupError instanceof GeminiAnalysisError) {
-        throw backupError;
+    let lastError: unknown = primaryError;
+
+    if (backup) {
+      try {
+        const backupResult = await runProvider(backup);
+        return {
+          ...backupResult,
+          meta: {
+            ...backupResult.meta,
+            notice:
+              "Primary AI provider was temporarily unavailable; completed using the configured backup provider.",
+          },
+        };
+      } catch (backupError) {
+        lastError = backupError;
       }
-      throw new GeminiAnalysisError(
-        "UPSTREAM_ERROR",
-        "Both primary and backup AI providers are currently unavailable. Please try again in a moment, or preview using Demo Mode.",
-        502
-      );
     }
+
+    if (finalFallback) {
+      try {
+        const finalResult = await runOpenAIFn(inputText, {
+          apiKey: finalFallback.apiKey,
+          baseUrl: finalFallback.baseUrl,
+          model: finalFallback.model,
+          fetchFn: options?.fetchFn,
+        });
+        return {
+          ...finalResult,
+          meta: {
+            ...finalResult.meta,
+            notice: backup
+              ? "Primary and backup AI providers were unavailable; completed using the final fallback provider."
+              : "Primary AI provider was temporarily unavailable; completed using the configured backup provider.",
+          },
+        };
+      } catch (finalError) {
+        lastError = finalError;
+      }
+    }
+
+    throw buildAllProvidersFailedError(lastError);
   }
 }
