@@ -406,11 +406,6 @@ export function BriefReadyApp() {
                   </>
                 )}
               </button>
-
-              <p className="mt-3 text-[11px] leading-relaxed text-slate-400">
-                Privacy note: Avoid pasting passwords or confidential client
-                secrets when using the free-tier Gemini API.
-              </p>
             </section>
 
             {/* Readiness Snapshot */}
